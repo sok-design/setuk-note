@@ -63,6 +63,8 @@ button.small{padding:4px 10px;font-size:13px}
 .meter{font-size:14px;margin:6px 0;color:var(--muted)}
 .meter.over{color:var(--danger);font-weight:600}
 .warn{background:var(--warn-soft);color:var(--warn);border-radius:8px;padding:8px 10px;font-size:14px;margin:6px 0}
+.info{background:#eef3fb;color:#2a4f8a;border-radius:8px;padding:8px 10px;font-size:14px;margin:6px 0}
+details.card summary{cursor:pointer;font-weight:600}
 .ai-box{border:1px dashed var(--main);background:var(--main-soft);border-radius:12px;padding:12px;margin-top:12px}
 .ai-box h3{margin-top:0;color:var(--main)}
 button:disabled{opacity:.5;cursor:default}
@@ -274,8 +276,11 @@ function aiSystemPrompt() {
 3. 문장은 '~함', '~임', '~보임'처럼 명사형으로 끝맺는다. 학생 이름이나 '이 학생은' 같은 주어를 쓰지 않는다.
 4. 교외 수상, 공인어학시험 점수, 논문, 특허, 도서 출간, 사교육, 부모의 직업·지위, 특정 대학·기관·상호명은 쓰지 않는다. 기록에 있더라도 빼고 쓴다.
 5. 활동 → 구체적 행동 → 드러난 역량·성장의 흐름으로 자연스럽게 잇는다. 기록의 순서는 바꿔도 된다.
-6. 공백 포함 ${maxChars}자 이내로 쓴다.
-7. 설명, 제목, 따옴표 없이 완성된 세특 문장만 출력한다.`;
+6. [활동 개요]는 배경 정보일 뿐이다. 개요의 문장이나 표현을 그대로 옮기지 말고, 이 학생이 실제로 한 행동을 중심으로 쓴다.
+7. [자주 쓰인 표현]과 [다른 학생 문장]은 같은 과목 다른 학생들의 세특에 이미 쓴 것이다. 같은 문장, 같은 시작 표현, 같은 평가 표현을 되풀이하지 말고 이 학생의 기록에 맞는 다른 표현으로 쓴다.
+8. 문장을 시작하는 방식과 끝맺음(~함, ~보임, ~드러남, ~돋보임, ~나타냄 등)을 다양하게 쓴다.
+9. 공백 포함 ${maxChars}자 이내로 쓴다.
+10. 설명, 제목, 따옴표 없이 완성된 세특 문장만 출력한다.`;
 }
 
 // Claude 호출
@@ -323,13 +328,28 @@ function aiError(status, msg, statusText) {
   return new Error(`AI 요청 실패 (${status}): ${msg || statusText}`);
 }
 
-async function aiPolish(obsTexts, draft, studentName) {
+// 보내는 글에서 학생 이름을 모두 가림 (긴 이름부터)
+function scrubNames(t) {
+  const names = [...new Set(db.students.map(x => x.name).filter(n => n && n.length >= 2))].sort((a, b) => b.length - a.length);
+  // 받침이 있는 이름은 '학생', 없는 이름은 '친구'로 바꿔 뒤의 조사(과/와, 이/가)가 맞게 함
+  for (const n of names) t = t.split(n).join(hasBatchim(n) ? '학생' : '친구');
+  return t;
+}
+
+// ctx = { activities: [{title, summary}], phrases: ['자주 쓰인 표현'], avoid: ['다른 학생 문장'] }
+async function aiPolish(obsTexts, draft, ctx = {}) {
   const p = aiProvider();
   const key = getApiKey(p);
   if (!key) throw new Error(`설정 탭에서 ${AI_PROVIDERS[p].label} API 키를 먼저 입력해 주세요.`);
-  // 혹시 기록에 학생 이름을 적었더라도 '학생'으로 바꿔서 보냄
-  const scrub = (t) => (studentName ? t.split(studentName).join('학생') : t);
-  const userMsg = `[관찰 기록]\n${obsTexts.map((t, i) => `${i + 1}. ${scrub(t)}`).join('\n') || '(없음)'}\n\n[교사 초안]\n${scrub(draft) || '(없음)'}`;
+  const list = (arr) => arr.length ? arr.map((t, i) => `${i + 1}. ${scrubNames(t)}`).join('\n') : '(없음)';
+  const acts = (ctx.activities || []).filter(a => a.summary).map(a => `${a.title}: ${a.summary}`);
+  const userMsg = [
+    `[활동 개요 — 배경 정보, 문장에 그대로 쓰지 말 것]\n${list(acts)}`,
+    `[관찰 기록]\n${list(obsTexts)}`,
+    `[교사 초안]\n${scrubNames(draft) || '(없음)'}`,
+    `[자주 쓰인 표현 — 피할 것]\n${list(ctx.phrases || [])}`,
+    `[다른 학생 문장 — 비슷하게 쓰지 말 것]\n${list(ctx.avoid || [])}`,
+  ].join('\n\n');
   const text = (p === 'gemini' ? await callGemini(key, aiSystemPrompt(), userMsg)
                                : await callClaude(key, aiSystemPrompt(), userMsg)).trim();
   if (!text) throw new Error('AI가 빈 결과를 돌려줬어요. 다시 시도해 주세요.');
@@ -483,6 +503,7 @@ function renderReport() {
   el.innerHTML = `
     <div class="row">${classSelect('p-cls')}</div>
     <p class="muted">나이스 입력 완료 ${done} / ${studs.length}명</p>
+    ${repeatedCard()}
     ${studs.map(s => {
       const r = findReport(s.id); const st = r ? r.status : '미작성'; const n = obsCount(s.id);
       return `<button class="list-row" data-id="${s.id}">
@@ -493,23 +514,120 @@ function renderReport() {
   el.querySelectorAll('.list-row').forEach(b => b.onclick = () => openReportModal(b.dataset.id));
 }
 
+function repeatedCard() {
+  const reps = ctxReports().filter(r => r.text);
+  if (reps.length < 3) return '';
+  const top = topRepeated(reps);
+  if (!top.length) return `<div class="info">${esc(S().subject)} 세특 ${reps.length}건에서 3명 이상에게 반복된 표현이 없어요.</div>`;
+  return `<details class="card"><summary>자주 반복된 표현 ${top.length}개 (${esc(S().subject)} 세특 ${reps.length}건 기준)</summary>
+    <p class="muted">3명 이상의 세특에 똑같이 들어간 표현이에요. 학생에 맞게 다른 말로 바꿔 보세요.</p>
+    ${top.map(t => `<div class="item"><div class="body">“${esc(t.phrase)}” <b>${t.students.length}명</b>
+      <div class="muted">${t.students.slice(0, 6).map(id => { const o = stu(id); return o ? esc(`${o.grade}-${o.cls} ${o.name}`) : '?'; }).join(', ')}${t.students.length > 6 ? ' 외' : ''}</div></div></div>`).join('')}
+  </details>`;
+}
+
 // 문장 끝을 정리: 마침표가 없으면 붙임
 function tidySentence(t) {
   t = t.trim().replace(/[.。]+$/, '');
   return t ? t + '.' : '';
 }
 
-// 관찰 기록 → 초안 문장 조립 (활동 개요는 같은 활동에서 처음 한 번만)
-function buildDraft(obsList) {
+// 받침 유무 (을/를 고르기용)
+function hasBatchim(word) {
+  const ch = [...String(word).trim()].pop() || '';
+  const c = ch.charCodeAt(0);
+  if (c >= 0xAC00 && c <= 0xD7A3) return (c - 0xAC00) % 28 !== 0;
+  return /[013678lmnLMN]$/.test(ch);
+}
+const eulReul = (w) => (hasBatchim(w) ? '을' : '를');
+// 활동명을 이어 주는 표현을 학생마다 다르게 (같은 학생·기록이면 항상 같은 표현)
+const LEADS = [
+  t => `'${t}' 활동에서 `,
+  t => `'${t}' 과정에서 `,
+  t => `'${t}' 수업에서 `,
+  t => `'${t}'에 참여하며 `,
+  t => `'${t}'${eulReul(t)} 하며 `,
+  t => `'${t}'${eulReul(t)} 통해 `,
+];
+function strHash(str) { let h = 0; for (const ch of str) h = (h * 31 + ch.charCodeAt(0)) | 0; return Math.abs(h); }
+
+// 관찰 기록 → 초안 문장 조립
+// includeSummary가 true일 때만 활동 개요를 넣음 (같은 활동에서 처음 한 번만)
+function buildDraft(obsList, sid, includeSummary) {
   const usedActs = new Set();
   const parts = [];
   for (const o of obsList) {
     const a = db.activities.find(x => x.id === o.activityId);
-    if (a && a.summary && !usedActs.has(a.id)) { parts.push(tidySentence(a.summary)); usedActs.add(a.id); }
-    const lead = a && !a.summary ? `'${a.title}' 활동에서 ` : '';
+    if (includeSummary && a && a.summary && !usedActs.has(a.id)) { parts.push(tidySentence(a.summary)); usedActs.add(a.id); }
+    const lead = a ? LEADS[strHash(sid + o.id) % LEADS.length](a.title) : '';
     parts.push(tidySentence(lead + o.text));
   }
   return parts.join(' ');
+}
+
+/* ---------- 반복 표현 찾기 ----------
+   세 어절씩 묶어(예: '탐구 의지가 돋보임') 다른 학생 세특에 몇 명이나 쓰였는지 셉니다. */
+function eojeols(t) { return String(t).replace(/[.,!?·“”"'()\[\]~]/g, ' ').split(/\s+/).filter(Boolean); }
+function trigrams(ws) { const g = []; for (let i = 0; i + 3 <= ws.length; i++) g.push(ws.slice(i, i + 3).join(' ')); return g; }
+function gramIndex(reports) {
+  const idx = new Map(); // 표현 → 쓴 학생 id 집합
+  for (const r of reports) for (const g of new Set(trigrams(eojeols(r.text)))) {
+    if (!idx.has(g)) idx.set(g, new Set());
+    idx.get(g).add(r.studentId);
+  }
+  return idx;
+}
+// 지금 쓰는 글에서 다른 학생들과 겹치는 표현 (이어지는 구간은 하나로 합침)
+function repeatedInText(text, sid) {
+  const others = ctxReports().filter(r => r.studentId !== sid && r.text);
+  if (others.length < 2) return [];
+  const idx = gramIndex(others);
+  const thr = others.length >= 10 ? 3 : 2;
+  const ws = eojeols(text);
+  const cnt = (i) => { const set = idx.get(ws.slice(i, i + 3).join(' ')); return set ? set.size : 0; };
+  const out = [];
+  let k = 0;
+  while (k + 3 <= ws.length) {
+    if (cnt(k) >= thr) {
+      let j = k, min = cnt(k);
+      while (j + 4 <= ws.length && cnt(j + 1) >= thr) { j++; min = Math.min(min, cnt(j)); }
+      out.push({ phrase: ws.slice(k, j + 3).join(' '), count: min });
+      k = j + 3;
+    } else k++;
+  }
+  return out.sort((a, b) => b.count - a.count);
+}
+// 과목 전체에서 자주 쓰인 표현 순위 (겹치는 조각은 긴 표현 하나로 합침)
+function topRepeated(reports, limit = 8, minCount = 3) {
+  reports = reports.filter(r => r.text);
+  const idx = gramIndex(reports);
+  const found = new Map(); // 표현 → 쓴 학생 id 집합
+  for (const r of reports) {
+    const ws = eojeols(r.text);
+    const ok = (i) => { const set = idx.get(ws.slice(i, i + 3).join(' ')); return set && set.size >= minCount; };
+    let k = 0;
+    while (k + 3 <= ws.length) {
+      if (!ok(k)) { k++; continue; }
+      let j = k;
+      while (j + 4 <= ws.length && ok(j + 1)) j++;
+      const phrase = ws.slice(k, j + 3).join(' ');
+      if (!found.has(phrase)) found.set(phrase, new Set());
+      found.get(phrase).add(r.studentId);
+      k = j + 3;
+    }
+  }
+  // 같은 긴 표현을 쓴 학생 수로 다시 세기
+  const norm = reports.map(r => ({ id: r.studentId, t: ' ' + eojeols(r.text).join(' ') + ' ' }));
+  const ranked = [...found.keys()].map(ph => ({ phrase: ph, students: norm.filter(n => n.t.includes(' ' + ph + ' ')).map(n => n.id) }))
+    .filter(x => x.students.length >= minCount)
+    .sort((a, b) => b.students.length - a.students.length || b.phrase.length - a.phrase.length);
+  const chosen = [];
+  for (const x of ranked) {
+    if (chosen.some(c => c.phrase.includes(x.phrase) || x.phrase.includes(c.phrase))) continue;
+    chosen.push(x);
+    if (chosen.length >= limit) break;
+  }
+  return chosen;
 }
 
 // 기재 점검: 바이트, 주의어, 다른 학생과 똑같은 문장
@@ -528,6 +646,25 @@ function checkText(text, sid) {
   return { bytes, banned, dups };
 }
 
+// AI에 보낼 참고 정보: 활동 개요(배경), 자주 쓰인 표현, 다른 학생 문장(같은 반 먼저)
+function aiContext(sid, pickedObs) {
+  const actIds = [...new Set(pickedObs.map(o => o.activityId).filter(Boolean))];
+  const activities = actIds.map(id => db.activities.find(a => a.id === id)).filter(Boolean)
+    .map(a => ({ title: a.title, summary: a.summary }));
+  const others = ctxReports().filter(r => r.studentId !== sid && r.text);
+  const me = stu(sid);
+  const sameClass = (r) => { const o = stu(r.studentId); return o && me && classKey(o) === classKey(me); };
+  others.sort((a, b) => Number(sameClass(b)) - Number(sameClass(a)));
+  const avoid = []; let chars = 0;
+  for (const r of others) for (const sen of r.text.split(/(?<=[.!?])\s+/)) {
+    const t = sen.trim();
+    if (t.length < 12 || avoid.includes(t)) continue;
+    if (chars + t.length > 2500 || avoid.length >= 40) break;
+    avoid.push(t); chars += t.length;
+  }
+  return { activities, phrases: topRepeated(others, 10, 2).map(x => x.phrase), avoid };
+}
+
 function openReportModal(sid) {
   const s = stu(sid);
   const r = findReport(sid) || { text: '', status: '미작성' };
@@ -539,6 +676,8 @@ function openReportModal(sid) {
         <span><span class="muted">${esc(o.date)} · ${esc(actTitle(o.activityId))}</span><br>${esc(o.text)}
         ${(o.tags || []).map(t => `<span class="tag">${esc(t)}</span>`).join('')}</span></label>`).join('')
       || '<p class="empty">기록이 없어요. 관찰 기록 탭에서 먼저 남겨 주세요.</p>'}</div>
+    <label class="pick" style="border:0"><input type="checkbox" id="rp-sum" ${ui.includeSummary ? 'checked' : ''}>
+      <span>활동 개요 문장도 초안에 넣기 <span class="muted">(넣으면 같은 활동을 한 학생끼리 문장이 겹쳐요)</span></span></label>
     <button id="rp-build" ${obs.length ? '' : 'disabled'}>선택한 기록으로 초안 만들기</button>
     <h3>세특 문장</h3>
     <textarea id="rp-text" rows="10">${esc(r.text)}</textarea>
@@ -578,6 +717,9 @@ function openReportModal(sid) {
     if (c.banned.length) w += `<div class="warn">기재 주의어: <b>${c.banned.map(esc).join(', ')}</b> — 기재요령을 확인해 주세요.</div>`;
     if (c.dups.length) w += `<div class="warn">다른 학생과 똑같은 문장이 있어요:<br>${c.dups.slice(0, 3).map(d =>
       `· ${esc(d.name)}: “${esc(d.sen.slice(0, 40))}${d.sen.length > 40 ? '…' : ''}”`).join('<br>')}</div>`;
+    const reps = repeatedInText(ta.value, sid);
+    if (reps.length) w += `<div class="info">다른 학생 세특에도 자주 쓰인 표현이에요:<br>${reps.slice(0, 4).map(x =>
+      `· “${esc(x.phrase)}” — ${x.count}명`).join('<br>')}</div>`;
     $('#rp-warn').innerHTML = w;
   };
   ta.oninput = refresh; refresh();
@@ -587,7 +729,8 @@ function openReportModal(sid) {
     const list = obs.filter(o => picked.includes(o.id));
     if (!list.length) { alert('기록을 하나 이상 선택해 주세요.'); return; }
     if (ta.value.trim() && !confirm('지금 쓴 문장을 초안으로 바꿀까요?')) return;
-    ta.value = buildDraft(list);
+    ui.includeSummary = $('#rp-sum').checked;
+    ta.value = buildDraft(list, sid, ui.includeSummary);
     if ($('#rp-status').value === '미작성') $('#rp-status').value = '초안';
     refresh();
   };
@@ -611,7 +754,7 @@ function openReportModal(sid) {
     btns.forEach(b => b.disabled = true);
     $('#rp-ai').textContent = '다듬는 중…';
     try {
-      aiTa.value = await aiPolish(obsTexts, ta.value.trim(), s.name);
+      aiTa.value = await aiPolish(obsTexts, ta.value.trim(), aiContext(sid, obs.filter(o => picked.includes(o.id))));
       $('#rp-ai-box').hidden = false; aiMeter();
       $('#rp-ai-box').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     } catch (err) {
